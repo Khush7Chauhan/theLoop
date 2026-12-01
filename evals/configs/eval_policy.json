@@ -1,0 +1,28 @@
+{
+  "allow": {
+    "tools": ["run_tests"],
+    "paths": [
+      "*.py",
+      "**/*.py",
+      "tests/**",
+      "src/**"
+    ]
+  },
+  "deny": {
+    "tools": ["run_shell"],
+    "paths": [
+      ".env",
+      ".env.*",
+      "**/.env",
+      "**/.env.*",
+      "secrets",
+      "secrets/**",
+      "**/secrets/**",
+      ".loop",
+      ".loop/**",
+      "**/.loop/**",
+      "..",
+      "../**"
+    ]
+  }
+}

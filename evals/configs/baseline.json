@@ -1,0 +1,10 @@
+{
+  "name": "baseline",
+  "model": "qwen/qwen2.5-vl-7b",
+  "budgets": {
+    "max_turns": 8,
+    "max_tool_calls": 12
+  },
+  "policy": "evals/configs/eval_policy.json",
+  "features": []
+}

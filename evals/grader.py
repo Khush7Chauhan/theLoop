@@ -53,6 +53,12 @@ class TaskEvalResult(BaseModel):
     error: str | None = None
     oracle: bool = False
     agent_command: list[str] = Field(default_factory=list)
+    turns: int = 0
+    tool_calls: int = 0
+    estimated_cost_usd: float = 0.0
+    wall_clock_s: float | None = None
+    trace_path: str | None = None
+    failure_category: str | None = None
 
 
 def validate_task(task_dir: str | Path) -> Path:

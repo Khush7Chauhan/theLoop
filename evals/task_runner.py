@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Sequence
 
 from the_loop.sandbox.docker import DEFAULT_IMAGE, run_in_sandbox
+from the_loop.observability.summary import RunSummary
 
 from evals.grader import (
     EvalError,
@@ -192,25 +193,42 @@ def _hidden_tests_absent(workspace: Path, hidden_dir: Path) -> bool:
     return True
 
 
-def _read_summary(run_dir: Path) -> tuple[str | None, str | None, str | None]:
-    """Return ``(status, path, error)`` without failing the eval on bad output."""
+def _read_summary(
+    run_dir: Path,
+) -> tuple[str | None, str | None, str | None, RunSummary | None]:
+    """Return summary details without failing the eval on bad output."""
     path = run_dir / "summary.json"
     if not path.is_file():
-        return None, None, "agent did not write summary.json"
+        return None, None, "agent did not write summary.json", None
 
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
-        return None, str(path), f"agent summary.json is invalid: {error}"
+        return None, str(path), f"agent summary.json is invalid: {error}", None
 
     try:
-        from the_loop.observability.summary import RunSummary
-
         summary = RunSummary.model_validate(raw)
     except Exception as error:  # noqa: BLE001 - summary is diagnostic only
-        return None, str(path), f"agent summary.json is invalid: {error}"
+        return None, str(path), f"agent summary.json is invalid: {error}", None
 
-    return summary.status, str(path), None
+    return summary.status, str(path), None, summary
+
+
+def _trace_has_policy_denial(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(event, dict)
+            and event.get("type") == "policy_decision"
+            and event.get("decision") == "deny"
+        ):
+            return True
+    return False
 
 
 def _grade_workspace(
@@ -281,6 +299,7 @@ def run_single_task(
     grading_timeout_s: int = 120,
     keep_workspace: bool = False,
     temp_root: str | Path | None = None,
+    trace_path: str | Path | None = None,
     image: str = DEFAULT_IMAGE,
 ) -> TaskEvalResult:
     """Run one task in isolation and grade its hidden tests.
@@ -328,6 +347,9 @@ def run_single_task(
     agent_timed_out = False
     summary_status: str | None = None
     summary_path: str | None = None
+    summary = None
+    retained_trace_path: str | None = None
+    policy_denied = False
     hidden_absent = True
     agent_cmd: list[str] = []
     grading = {
@@ -383,9 +405,19 @@ def run_single_task(
             except OSError as error:
                 errors.append(f"could not start agent: {error}")
 
-            summary_status, summary_path, summary_error = _read_summary(run_dir)
+            summary_status, summary_path, summary_error, summary = _read_summary(run_dir)
             if summary_error:
                 errors.append(summary_error)
+            if summary is not None and trace_path is not None:
+                source_trace = Path(summary.trace_path)
+                if not source_trace.is_absolute():
+                    source_trace = run_dir / source_trace
+                if source_trace.is_file():
+                    policy_denied = _trace_has_policy_denial(source_trace)
+                    target_trace = Path(trace_path).expanduser().resolve()
+                    target_trace.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source_trace, target_trace)
+                    retained_trace_path = str(target_trace)
 
         if hidden_absent:
             grading = _grade_workspace(
@@ -426,4 +458,14 @@ def run_single_task(
         error="; ".join(errors) if errors else None,
         oracle=bool(use_oracle),
         agent_command=agent_cmd,
+        turns=summary.turns if summary is not None else 0,
+        tool_calls=summary.tool_calls if summary is not None else 0,
+        estimated_cost_usd=(
+            summary.estimated_cost_usd if summary is not None else 0.0
+        ),
+        wall_clock_s=summary.wall_clock_s if summary is not None else None,
+        trace_path=retained_trace_path,
+        failure_category=(
+            "policy_denial" if policy_denied and not grading["passed"] else None
+        ),
     )

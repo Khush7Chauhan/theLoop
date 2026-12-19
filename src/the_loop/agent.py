@@ -85,6 +85,7 @@ class Agent:
         max_tokens = getattr(self.config, "max_tokens", None)
         guard = None
         test_gate = None
+        compressor = None
         features = getattr(self.config, "features", frozenset())
         if "loop_guard" in features:
             from the_loop.features.loop_guard import LoopGuard
@@ -94,6 +95,10 @@ class Agent:
             from the_loop.features.test_feedback import TestFeedbackGate
 
             test_gate = TestFeedbackGate()
+        if "compression" in features:
+            from the_loop.features.compression import ContextCompressor
+
+            compressor = ContextCompressor()
 
         self.messages = [
             {"role": "system", "content": self.system_prompt},
@@ -119,8 +124,21 @@ class Agent:
                     break
 
                 state["turns"] = turn
+                llm_messages = self.messages
+                if compressor is not None:
+                    comp = compressor.compress(self.messages)
+                    llm_messages = comp.messages
+                    if comp.compressed_count > 0:
+                        self._emit(
+                            "context_compressed",
+                            compressed_count=comp.compressed_count,
+                            chars_before=comp.chars_before,
+                            chars_after=comp.chars_after,
+                            chars_saved=comp.chars_before - comp.chars_after,
+                        )
+
                 response = self.llm_client.complete(
-                    self.messages,
+                    llm_messages,
                     tools=self.tool_registry.tool_schemas(),
                 )
                 state["prompt_tokens"] += int(getattr(response, "prompt_tokens", 0) or 0)

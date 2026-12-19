@@ -9,6 +9,13 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from evals.taxonomy import (
+    FAILURE_CATEGORIES,
+    classify_failure,
+    load_trace_events,
+    summarize_feature_signals,
+)
+
 
 def _percentile(values: list[float], percentile: float) -> float | None:
     if not values:
@@ -47,7 +54,7 @@ def compute_metrics(results: list[dict], trials: int = 1) -> dict:
     failed_results = [result for result in results if not result.get("passed")]
     failure_counts: dict[str, int] = defaultdict(int)
     for result in failed_results:
-        category = result.get("failure_category") or "unknown"
+        category, _reason = classify_failure(result)
         failure_counts[str(category)] += 1
 
     metrics = {
@@ -197,11 +204,197 @@ def render_report(document: dict) -> str:
             lines.append(
                 f"| {result.get('task_id', 'unknown')} | "
                 f"{result.get('trial_index', 1)} | "
-                f"{result.get('failure_category') or 'unknown'} | "
+                f"{classify_failure(result)[0]} | "
                 f"{_trace_link(result)} |"
             )
     else:
         lines.append("No failed runs.")
+    return "\n".join(lines) + "\n"
+
+
+def _config_label(document: dict, path: Path | None = None) -> str:
+    metadata = document.get("metadata", {}) if isinstance(document, dict) else {}
+    config = metadata.get("config", {}) if isinstance(metadata, dict) else {}
+    eval_config = config.get("eval_config", {}) if isinstance(config, dict) else {}
+    if isinstance(eval_config, dict) and eval_config.get("name"):
+        return str(eval_config["name"])
+    if path is not None:
+        return path.parent.name
+    return str(metadata.get("name", "unknown"))
+
+
+def _config_features(document: dict) -> list[str]:
+    metadata = document.get("metadata", {}) if isinstance(document, dict) else {}
+    config = metadata.get("config", {}) if isinstance(metadata, dict) else {}
+    eval_config = config.get("eval_config", {}) if isinstance(config, dict) else {}
+    features = eval_config.get("features", []) if isinstance(eval_config, dict) else []
+    return [str(feature) for feature in features] if isinstance(features, list) else []
+
+
+def _prompt_tokens(result: dict) -> int:
+    for key in ("prompt_tokens", "mean_prompt_tokens"):
+        value = result.get(key)
+        if value is not None:
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                pass
+
+    summary_path = result.get("summary_path")
+    if summary_path:
+        try:
+            summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+            if isinstance(summary, dict) and summary.get("prompt_tokens") is not None:
+                return max(0, int(summary["prompt_tokens"]))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    events = load_trace_events(result.get("trace_path"))
+    return sum(
+        int(event.get("prompt_tokens") or 0)
+        for event in events
+        if event.get("type") == "llm_turn"
+    )
+
+
+def _comparison_metrics(document: dict) -> dict:
+    results = document.get("results", []) if isinstance(document, dict) else []
+    metrics = compute_metrics(results, int(document.get("metadata", {}).get("trials", 1)))
+    prompt_values = [_prompt_tokens(result) for result in results]
+    mean_prompt = (
+        sum(prompt_values) / len(prompt_values) if prompt_values else 0.0
+    )
+    taxonomy_counts: dict[str, int] = defaultdict(int)
+    feature_counts = {
+        "loop_guard_nudges": 0,
+        "loop_guard_aborts": 0,
+        "test_feedback_nudges": 0,
+        "context_compressions": 0,
+        "policy_denials": 0,
+    }
+    for result in results:
+        if not result.get("passed"):
+            category, _reason = classify_failure(result)
+            taxonomy_counts[category] += 1
+        events = load_trace_events(result.get("trace_path"))
+        for key, count in summarize_feature_signals(events).items():
+            feature_counts[key] += count
+
+    top_failure = "N/A"
+    if taxonomy_counts:
+        top_failure = min(
+            taxonomy_counts,
+            key=lambda category: (
+                -taxonomy_counts[category],
+                FAILURE_CATEGORIES.index(category)
+                if category in FAILURE_CATEGORIES
+                else len(FAILURE_CATEGORIES),
+            ),
+        )
+    return {
+        "metrics": metrics,
+        "mean_prompt_tokens": mean_prompt,
+        "taxonomy_counts": dict(taxonomy_counts),
+        "feature_counts": feature_counts,
+        "top_failure": top_failure,
+    }
+
+
+def render_comparison(
+    documents: list[dict],
+    paths: list[Path] | None = None,
+    baseline_index: int = 0,
+) -> str:
+    """Render 2+ result documents as a side-by-side Markdown comparison."""
+    if len(documents) < 2:
+        raise ValueError("Comparison mode requires at least two results files.")
+    if not 0 <= baseline_index < len(documents):
+        raise ValueError("baseline_index is out of range.")
+    if paths is None:
+        paths = [None] * len(documents)
+    elif len(paths) != len(documents):
+        raise ValueError("paths must have the same length as documents.")
+
+    prepared = [_comparison_metrics(document) for document in documents]
+    baseline = prepared[baseline_index]
+    baseline_pass_rate = baseline["metrics"]["pass_rate_pct"]
+    baseline_prompt = baseline["mean_prompt_tokens"]
+
+    lines = [
+        "# Ablation comparison",
+        "",
+        "## Side-by-Side Comparison Table",
+        "",
+        "| Config | Features | Pass Rate (Δ vs Base) | Cost/Resolved | Mean Prompt Tokens (Δ%) | p95 Latency (s) | Mean Tool Calls | Top Failure Mode |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for index, (document, path, item) in enumerate(
+        zip(documents, paths, prepared)
+    ):
+        metrics = item["metrics"]
+        pass_rate = metrics["pass_rate_pct"]
+        pass_delta = pass_rate - baseline_pass_rate
+        if index == baseline_index:
+            pass_delta_text = "+0.0 pp"
+        else:
+            pass_delta_text = f"{pass_delta:+.1f} pp"
+
+        cost = metrics["cost_per_resolved_usd"]
+        cost_text = "N/A" if cost is None else f"${cost:.6f}"
+        prompt = item["mean_prompt_tokens"]
+        if baseline_prompt == 0:
+            prompt_delta_text = "N/A"
+        elif index == baseline_index:
+            prompt_delta_text = "+0.0%"
+        else:
+            prompt_delta = (prompt - baseline_prompt) / baseline_prompt * 100
+            prompt_delta_text = f"{prompt_delta:+.1f}%"
+
+        p95 = metrics["p95_wall_clock_s"]
+        p95_text = "N/A" if p95 is None else f"{p95:.2f}"
+        features = _config_features(document)
+        features_text = ", ".join(features) if features else "none"
+        label = _config_label(document, path)
+        lines.append(
+            f"| {label} | {features_text} | "
+            f"{metrics['resolved']}/{metrics['total']} ({pass_rate:.1f}%, {pass_delta_text}) | "
+            f"{cost_text} | {prompt:.1f} ({prompt_delta_text}) | "
+            f"{p95_text} | {metrics['mean_tool_calls']:.2f} | {item['top_failure']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Failure Taxonomy Matrix",
+            "",
+        ]
+    )
+    category_columns = " | ".join(FAILURE_CATEGORIES)
+    lines.append(f"| Config | {category_columns} |")
+    lines.append("| --- | " + " | ".join("---:" for _category in FAILURE_CATEGORIES) + " |")
+    for document, path, item in zip(documents, paths, prepared):
+        counts = item["taxonomy_counts"]
+        label = _config_label(document, path)
+        values = " | ".join(str(counts.get(category, 0)) for category in FAILURE_CATEGORIES)
+        lines.append(f"| {label} | {values} |")
+
+    lines.extend(
+        [
+            "",
+            "## Feature Telemetry Summary",
+            "",
+            "| Config | loop_guard nudges | loop_guard aborts | test_feedback nudges | context compressions | policy denials |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for document, path, item in zip(documents, paths, prepared):
+        counts = item["feature_counts"]
+        label = _config_label(document, path)
+        lines.append(
+            f"| {label} | {counts['loop_guard_nudges']} | "
+            f"{counts['loop_guard_aborts']} | {counts['test_feedback_nudges']} | "
+            f"{counts['context_compressions']} | {counts['policy_denials']} |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -219,14 +412,40 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results_json", nargs="+", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="Results file to use as the baseline in multi-file mode.",
+    )
     args = parser.parse_args(argv)
-    if args.output is not None and len(args.results_json) != 1:
-        parser.error("--output can only be used with a single results file")
+    if args.baseline is not None and len(args.results_json) < 2:
+        parser.error("--baseline requires at least two results files")
 
     rendered: list[str] = []
     try:
-        for path in args.results_json:
-            document = _load_results(path)
+        documents = [_load_results(path) for path in args.results_json]
+        if len(documents) > 1:
+            baseline_index = 0
+            if args.baseline is not None:
+                baseline_resolved = args.baseline.expanduser().resolve()
+                matches = [
+                    index
+                    for index, path in enumerate(args.results_json)
+                    if path.expanduser().resolve() == baseline_resolved
+                ]
+                if not matches:
+                    raise ValueError(
+                        f"--baseline results file was not in the input list: {baseline_resolved}"
+                    )
+                baseline_index = matches[0]
+            report = render_comparison(documents, args.results_json, baseline_index)
+            if args.output is not None:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_text(report, encoding="utf-8")
+            rendered.append(report)
+        else:
+            path = args.results_json[0]
+            document = documents[0]
             report = render_report(document)
             output_path = (
                 args.output

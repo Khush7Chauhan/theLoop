@@ -23,6 +23,7 @@ DEFAULT_MAX_TOOL_CALLS = 12
 
 _POLICY_SECTIONS = ("allow", "deny")
 _POLICY_KEYS = ("tools", "paths")
+SUPPORTED_FEATURES = frozenset({"loop_guard"})
 
 
 def empty_policy() -> dict:

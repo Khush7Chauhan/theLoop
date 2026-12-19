@@ -83,6 +83,12 @@ class Agent:
         max_turns = int(getattr(self.config, "max_turns", 8))
         max_tool_calls = int(getattr(self.config, "max_tool_calls", 12))
         max_tokens = getattr(self.config, "max_tokens", None)
+        guard = None
+        features = getattr(self.config, "features", frozenset())
+        if "loop_guard" in features:
+            from the_loop.features.loop_guard import LoopGuard
+
+            guard = LoopGuard()
 
         self.messages = [
             {"role": "system", "content": self.system_prompt},
@@ -150,6 +156,7 @@ class Agent:
                     break
 
                 budget_hit = False
+                guard_abort = False
                 for tool_call in tool_calls:
                     if self._wall_clock_exceeded(started):
                         status = "budget_exceeded"
@@ -189,7 +196,47 @@ class Agent:
                         }
                     )
 
+                    if guard is not None:
+                        raw_args = (
+                            tool_call.get("arguments", "{}")
+                            if isinstance(tool_call, dict)
+                            else getattr(tool_call, "arguments", "{}")
+                        )
+                        try:
+                            args = json.loads(raw_args or "{}")
+                            if not isinstance(args, dict):
+                                args = {"value": args}
+                        except (json.JSONDecodeError, TypeError):
+                            args = {"raw": str(raw_args)}
+
+                        decision = guard.record(outcome.tool, args, outcome)
+                        if decision.action == "nudge":
+                            self._emit(
+                                "loop_guard_nudge",
+                                reason=decision.reason,
+                            )
+                            self.messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "[Loop guard] "
+                                        + (decision.message or "Change your approach.")
+                                    ),
+                                }
+                            )
+                            break
+                        if decision.action == "abort":
+                            self._emit(
+                                "loop_guard_abort",
+                                reason=decision.reason,
+                            )
+                            guard_abort = True
+                            break
+
                 if budget_hit:
+                    break
+                if guard_abort:
+                    status = "gave_up"
                     break
             else:
                 status = "budget_exceeded"

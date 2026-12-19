@@ -84,11 +84,16 @@ class Agent:
         max_tool_calls = int(getattr(self.config, "max_tool_calls", 12))
         max_tokens = getattr(self.config, "max_tokens", None)
         guard = None
+        test_gate = None
         features = getattr(self.config, "features", frozenset())
         if "loop_guard" in features:
             from the_loop.features.loop_guard import LoopGuard
 
             guard = LoopGuard()
+        if "test_feedback" in features:
+            from the_loop.features.test_feedback import TestFeedbackGate
+
+            test_gate = TestFeedbackGate()
 
         self.messages = [
             {"role": "system", "content": self.system_prompt},
@@ -147,6 +152,28 @@ class Agent:
                     break
 
                 if not tool_calls:
+                    if test_gate is not None:
+                        decision = test_gate.check_completion()
+                        if decision.action == "nudge":
+                            self._emit(
+                                "test_feedback_nudge",
+                                reason=decision.reason,
+                            )
+                            self.messages.append(
+                                {
+                                    "role": "user",
+                                    "content": decision.message or "",
+                                }
+                            )
+                            continue
+                        if decision.reason in {
+                            "tests_blocked",
+                            "max_nudges_reached",
+                        }:
+                            self._emit(
+                                "test_feedback_bypass",
+                                reason=decision.reason,
+                            )
                     content = getattr(response, "content", None)
                     status = (
                         "resolved"
@@ -170,6 +197,8 @@ class Agent:
 
                     outcome = self.tool_registry.execute(tool_call)
                     state["tool_calls"] += 1
+                    if test_gate is not None:
+                        test_gate.record_tool(outcome.tool, outcome)
 
                     self._emit(
                         "policy_decision",

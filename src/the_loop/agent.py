@@ -7,6 +7,7 @@ tool registry, event logger, and config object.
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 import uuid
@@ -16,7 +17,7 @@ from typing import Any
 from the_loop.llm.pricing import estimate_cost_usd
 from the_loop.observability.events import utc_timestamp
 from the_loop.observability.summary import RunSummary
-from the_loop.state.checkpoint import Checkpoint, CheckpointStore
+from the_loop.state.checkpoint import Checkpoint, CheckpointError, CheckpointStore
 
 SYSTEM_PROMPT = (
     "You are a tiny coding agent. Use tools when you need to inspect "
@@ -87,7 +88,7 @@ class Agent:
         run_id: str,
         created_at: str,
         task: str,
-        state: dict[str, int],
+        state: dict[str, Any],
         started: float,
         guard: Any,
         test_gate: Any,
@@ -109,12 +110,8 @@ class Agent:
             tool_calls_used=state["tool_calls"],
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            estimated_cost_usd=estimate_cost_usd(
-                getattr(self.config, "model", ""),
-                prompt_tokens,
-                completion_tokens,
-            ),
+            total_tokens=state["total_tokens"],
+            estimated_cost_usd=state["estimated_cost_usd"],
             elapsed_wall_clock_s=max(0.0, time.monotonic() - started),
             status=status,
             messages=self.messages,
@@ -137,24 +134,98 @@ class Agent:
             path=str(path),
         )
 
-    def run(self, task: str) -> RunSummary:
+    def run(
+        self,
+        task: str | None = None,
+        *,
+        resume_from: str | Path | Checkpoint | None = None,
+        allow_config_drift: bool = False,
+        trace_path: str | None = None,
+    ) -> RunSummary:
+        checkpoint: Checkpoint | None = None
+        if resume_from is not None:
+            if isinstance(resume_from, Checkpoint):
+                checkpoint = Checkpoint.model_validate(resume_from.model_dump())
+            else:
+                if self.checkpoint_store is None:
+                    if isinstance(resume_from, Path) or str(resume_from).lower().endswith(
+                        ".json"
+                    ):
+                        self.checkpoint_store = CheckpointStore(
+                            Path(resume_from).expanduser().resolve().parent
+                        )
+                    else:
+                        raise CheckpointError(
+                            "A checkpoint directory is required to resume by run ID."
+                        )
+                checkpoint = self.checkpoint_store.load(resume_from)
+
+            if checkpoint.status == "resolved":
+                raise CheckpointError(
+                    f"Checkpoint {checkpoint.run_id!r} is already resolved."
+                )
+            config_drift = checkpoint.config_hash != self._config_hash()
+            if config_drift and not allow_config_drift:
+                raise CheckpointError(
+                    "Checkpoint configuration hash "
+                    f"{checkpoint.config_hash} differs from current configuration "
+                    f"{self._config_hash()}; use --allow-config-drift to resume."
+                )
+            task = checkpoint.task_prompt
+        elif task is None:
+            raise ValueError("A task prompt is required for a new run.")
+        else:
+            config_drift = False
+
         started = time.monotonic()
         status = "error"
-        trace_parent = Path(self.trace_path).parent.name
-        run_id = trace_parent or uuid.uuid4().hex
-        if (
-            run_id in {".", ".."}
-            or ".." in run_id
-            or not all(character.isalnum() or character in "._-" for character in run_id)
-        ):
-            run_id = uuid.uuid4().hex
-        created_at = utc_timestamp()
-        state = {
-            "turns": 0,
-            "tool_calls": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-        }
+        if checkpoint is None:
+            trace_parent = Path(self.trace_path).parent.name
+            run_id = trace_parent or uuid.uuid4().hex
+            if (
+                run_id in {".", ".."}
+                or ".." in run_id
+                or not all(
+                    character.isalnum() or character in "._-" for character in run_id
+                )
+            ):
+                run_id = uuid.uuid4().hex
+            created_at = utc_timestamp()
+            state = {
+                "turns": 0,
+                "tool_calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "base_prompt_tokens": 0,
+                "base_completion_tokens": 0,
+                "base_estimated_cost_usd": 0.0,
+                "reprice_cumulative_cost": True,
+            }
+        else:
+            run_id = checkpoint.run_id
+            created_at = checkpoint.created_at
+            state = {
+                "turns": checkpoint.turn,
+                "tool_calls": checkpoint.tool_calls_used,
+                "prompt_tokens": checkpoint.prompt_tokens,
+                "completion_tokens": checkpoint.completion_tokens,
+                "total_tokens": checkpoint.total_tokens,
+                "estimated_cost_usd": checkpoint.estimated_cost_usd,
+                "base_prompt_tokens": checkpoint.prompt_tokens,
+                "base_completion_tokens": checkpoint.completion_tokens,
+                "base_estimated_cost_usd": checkpoint.estimated_cost_usd,
+                "reprice_cumulative_cost": checkpoint.model
+                == str(getattr(self.config, "model", "")),
+            }
+            started -= checkpoint.elapsed_wall_clock_s
+
+        self.trace_path = (
+            trace_path
+            or (checkpoint.trace_path if checkpoint and checkpoint.trace_path else None)
+            or self.trace_path
+        )
         pending_tool_calls: list[Any] = []
         max_turns = int(getattr(self.config, "max_turns", 8))
         max_tool_calls = int(getattr(self.config, "max_tool_calls", 12))
@@ -166,20 +237,34 @@ class Agent:
         if "loop_guard" in features:
             from the_loop.features.loop_guard import LoopGuard
 
-            guard = LoopGuard()
+            guard = (
+                LoopGuard.from_state(checkpoint.feature_state["loop_guard"])
+                if checkpoint is not None
+                and "loop_guard" in checkpoint.feature_state
+                else LoopGuard()
+            )
         if "test_feedback" in features:
             from the_loop.features.test_feedback import TestFeedbackGate
 
-            test_gate = TestFeedbackGate()
+            test_gate = (
+                TestFeedbackGate.from_state(checkpoint.feature_state["test_feedback"])
+                if checkpoint is not None
+                and "test_feedback" in checkpoint.feature_state
+                else TestFeedbackGate()
+            )
         if "compression" in features:
             from the_loop.features.compression import ContextCompressor
 
             compressor = ContextCompressor()
 
-        self.messages = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": task},
-        ]
+        self.messages = (
+            copy.deepcopy(checkpoint.messages)
+            if checkpoint is not None
+            else [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": task},
+            ]
+        )
 
         def cancel_pending_tool_calls(reason: str) -> None:
             for pending_call in pending_tool_calls:
@@ -196,20 +281,36 @@ class Agent:
             pending_tool_calls.clear()
 
         try:
-            self._emit(
-                "run_start",
-                task=task,
-                model=getattr(self.config, "model", ""),
-                config_hash=self._config_hash(),
-                headless=bool(getattr(self.config, "headless", False)),
-                max_turns=max_turns,
-                max_tool_calls=max_tool_calls,
-                max_tokens=max_tokens,
-                max_wall_clock_s=getattr(self.config, "max_wall_clock_s", None),
-            )
+            if checkpoint is not None:
+                self._emit(
+                    "run_resumed",
+                    run_id=run_id,
+                    resumed_from_turn=checkpoint.turn,
+                    previous_status=checkpoint.status,
+                    config_drift=config_drift,
+                )
+            else:
+                self._emit(
+                    "run_start",
+                    task=task,
+                    model=getattr(self.config, "model", ""),
+                    config_hash=self._config_hash(),
+                    headless=bool(getattr(self.config, "headless", False)),
+                    max_turns=max_turns,
+                    max_tool_calls=max_tool_calls,
+                    max_tokens=max_tokens,
+                    max_wall_clock_s=getattr(self.config, "max_wall_clock_s", None),
+                )
 
-            for turn in range(1, max_turns + 1):
+            for turn in range(state["turns"] + 1, max_turns + 1):
                 if self._wall_clock_exceeded(started):
+                    status = "budget_exceeded"
+                    break
+
+                if checkpoint is not None and (
+                    (max_tokens is not None and state["total_tokens"] >= int(max_tokens))
+                    or state["tool_calls"] >= max_tool_calls
+                ):
                     status = "budget_exceeded"
                     break
 
@@ -235,6 +336,31 @@ class Agent:
                 state["completion_tokens"] += int(
                     getattr(response, "completion_tokens", 0) or 0
                 )
+                response_prompt_tokens = int(
+                    getattr(response, "prompt_tokens", 0) or 0
+                )
+                response_completion_tokens = int(
+                    getattr(response, "completion_tokens", 0) or 0
+                )
+                state["total_tokens"] += (
+                    response_prompt_tokens + response_completion_tokens
+                )
+                if state["reprice_cumulative_cost"]:
+                    state["estimated_cost_usd"] = estimate_cost_usd(
+                        getattr(self.config, "model", ""),
+                        state["prompt_tokens"],
+                        state["completion_tokens"],
+                    )
+                else:
+                    state["estimated_cost_usd"] = (
+                        state["base_estimated_cost_usd"]
+                        + estimate_cost_usd(
+                            getattr(self.config, "model", ""),
+                            state["prompt_tokens"] - state["base_prompt_tokens"],
+                            state["completion_tokens"]
+                            - state["base_completion_tokens"],
+                        )
+                    )
 
                 tool_calls = list(getattr(response, "tool_calls", []) or [])
                 self._emit(
@@ -251,7 +377,7 @@ class Agent:
                 self.messages.append(response.to_assistant_message())
                 pending_tool_calls = list(tool_calls)
 
-                total_tokens = state["prompt_tokens"] + state["completion_tokens"]
+                total_tokens = state["total_tokens"]
                 if max_tokens is not None and total_tokens >= int(max_tokens):
                     cancel_pending_tool_calls("token_budget_exceeded")
                     status = "budget_exceeded"
@@ -454,11 +580,7 @@ class Agent:
                 pass
         finally:
             wall_clock_s = max(0.0, time.monotonic() - started)
-            estimated_cost = estimate_cost_usd(
-                getattr(self.config, "model", ""),
-                state["prompt_tokens"],
-                state["completion_tokens"],
-            )
+            estimated_cost = state["estimated_cost_usd"]
             self._save_checkpoint(
                 status=status,
                 run_id=run_id,

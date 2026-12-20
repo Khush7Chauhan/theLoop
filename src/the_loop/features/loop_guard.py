@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from the_loop.tools.base import ToolResult
 
@@ -37,6 +37,44 @@ class LoopGuard:
         self._consecutive_errors = 0
         self._failure_counts: dict[tuple[str, str], int] = {}
         self._nudges_used = 0
+
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "max_identical_failures": self.max_identical_failures,
+            "max_consecutive_errors": self.max_consecutive_errors,
+            "max_nudges": self.max_nudges,
+            "consecutive_errors": self._consecutive_errors,
+            "failure_counts": [
+                {
+                    "tool_name": tool_name,
+                    "canonical_args": canonical_args,
+                    "count": count,
+                }
+                for (tool_name, canonical_args), count in sorted(
+                    self._failure_counts.items()
+                )
+            ],
+            "nudges_used": self._nudges_used,
+        }
+
+    @classmethod
+    def from_state(cls, data: dict[str, Any]) -> LoopGuard:
+        guard = cls(
+            max_identical_failures=data.get("max_identical_failures", 2),
+            max_consecutive_errors=data.get("max_consecutive_errors", 3),
+            max_nudges=data.get("max_nudges", 1),
+        )
+        guard._consecutive_errors = data.get("consecutive_errors", 0)
+        guard._failure_counts = {
+            (item["tool_name"], item["canonical_args"]): item["count"]
+            for item in data.get("failure_counts", [])
+            if isinstance(item, dict)
+            and isinstance(item.get("tool_name"), str)
+            and isinstance(item.get("canonical_args"), str)
+            and isinstance(item.get("count"), int)
+        }
+        guard._nudges_used = data.get("nudges_used", 0)
+        return guard
 
     @staticmethod
     def _canonical_args(args: dict) -> str:

@@ -21,6 +21,7 @@ from the_loop.llm.client import LLMClient
 from the_loop.observability.events import EventLogger
 from the_loop.observability.summary import RunSummary, write_summary
 from the_loop.policy.approvals import HeadlessApprover, InteractiveApprover
+from the_loop.state.checkpoint import CheckpointError, CheckpointStore
 from the_loop.tools.registry import ToolRegistry
 
 _DEFAULT_LLM_CLIENT = LLMClient
@@ -37,7 +38,12 @@ def _new_llm_client(config):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the tiny coding agent loop.")
-    parser.add_argument("task", help="The task for the agent to perform.")
+    parser.add_argument(
+        "task",
+        nargs="?",
+        default=None,
+        help="The task for the agent to perform (not required with --resume).",
+    )
     parser.add_argument(
         "--workspace",
         default=None,
@@ -90,6 +96,22 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: <workspace>/.loop/runs/<run_id>)."
         ),
     )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Directory for loading and saving run checkpoints.",
+    )
+    parser.add_argument(
+        "--resume",
+        default=None,
+        metavar="RUN_ID_OR_PATH",
+        help="Resume a saved run by checkpoint run ID or JSON file path.",
+    )
+    parser.add_argument(
+        "--allow-config-drift",
+        action="store_true",
+        help="Allow resuming when the current configuration differs from the checkpoint.",
+    )
     return parser
 
 
@@ -125,8 +147,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"config error: {error}", file=sys.stderr)
         return 3
 
-    run_dir = _run_directory(config)
-    trace_path = run_dir / "trace.jsonl"
+    checkpoint = None
+    if config.resume is not None:
+        try:
+            checkpoint = CheckpointStore(
+                config.checkpoint_dir
+            ).load(config.resume)
+        except CheckpointError as error:
+            print(f"checkpoint error: {error}", file=sys.stderr)
+            return 3
+
+    if config.output_dir is not None:
+        run_dir = config.output_dir
+        trace_path = run_dir / "trace.jsonl"
+    elif checkpoint is not None and checkpoint.trace_path:
+        trace_path = Path(checkpoint.trace_path)
+        run_dir = trace_path.parent
+    elif checkpoint is not None:
+        run_dir = config.workspace / ".loop" / "runs" / checkpoint.run_id
+        trace_path = run_dir / "trace.jsonl"
+    else:
+        run_dir = _run_directory(config)
+        trace_path = run_dir / "trace.jsonl"
     summary_path = run_dir / "summary.json"
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -152,7 +194,12 @@ def main(argv: list[str] | None = None) -> int:
             config=config,
             trace_path=str(trace_path),
         )
-        summary = agent.run(config.task)
+        summary = agent.run(
+            config.task,
+            resume_from=config.resume,
+            allow_config_drift=config.allow_config_drift,
+            trace_path=str(trace_path) if config.output_dir is not None else None,
+        )
     except Exception as error:  # noqa: BLE001 - always emit a valid summary
         try:
             logger.emit(

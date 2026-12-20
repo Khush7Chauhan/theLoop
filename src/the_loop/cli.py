@@ -141,6 +141,12 @@ def _error_summary(config, trace_path: Path, started: float) -> RunSummary:
 
 
 def main(argv: list[str] | None = None) -> int:
+    actual_argv = sys.argv[1:] if argv is None else argv
+    if actual_argv and actual_argv[0] == "replay":
+        from the_loop.observability.replay import _run_replay_cli
+
+        return _run_replay_cli(actual_argv[1:])
+
     try:
         config = load_config(argv)
     except ConfigError as error:

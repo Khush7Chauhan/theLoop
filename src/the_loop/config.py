@@ -131,6 +131,7 @@ class RunConfig:
     max_wall_clock_s: float | None = None
     features: frozenset[str] = field(default_factory=frozenset)
     output_dir: Path | None = None
+    checkpoint_dir: Path | None = None
 
     def config_hash(self) -> str:
         return config_hash(self)

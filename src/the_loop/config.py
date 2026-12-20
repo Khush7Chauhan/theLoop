@@ -132,6 +132,8 @@ class RunConfig:
     features: frozenset[str] = field(default_factory=frozenset)
     output_dir: Path | None = None
     checkpoint_dir: Path | None = None
+    resume: str | None = None
+    allow_config_drift: bool = False
 
     def config_hash(self) -> str:
         return config_hash(self)
@@ -176,6 +178,18 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
     output_dir = (
         Path(args.output_dir).expanduser().resolve() if args.output_dir else None
     )
+    if args.checkpoint_dir:
+        checkpoint_dir = Path(args.checkpoint_dir).expanduser().resolve()
+    elif args.resume:
+        resume_path = Path(args.resume).expanduser()
+        if resume_path.suffix.lower() == ".json" and resume_path.is_file():
+            checkpoint_dir = resume_path.resolve().parent
+        else:
+            checkpoint_dir = workspace / ".loop" / "checkpoints"
+    else:
+        checkpoint_dir = None
+    if args.task is None and not args.resume:
+        raise ConfigError("A task prompt is required unless --resume is provided.")
 
     max_turns = _positive_int(args.max_turns, "--max-turns")
     max_tool_calls = _positive_int(args.max_tool_calls, "--max-tool-calls")
@@ -183,7 +197,7 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
     max_wall_clock_s = _positive_float(args.max_wall_clock_s, "--max-wall-clock-s")
 
     return RunConfig(
-        task=args.task,
+        task=args.task or "",
         workspace=workspace,
         headless=bool(args.headless),
         policy_file=policy_file,
@@ -199,6 +213,9 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         max_wall_clock_s=max_wall_clock_s,
         features=normalize_features(args.features),
         output_dir=output_dir,
+        checkpoint_dir=checkpoint_dir,
+        resume=args.resume,
+        allow_config_drift=bool(args.allow_config_drift),
     )
 
 

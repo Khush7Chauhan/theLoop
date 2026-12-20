@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
+from pathlib import Path
 from typing import Any
 
 from the_loop.llm.pricing import estimate_cost_usd
+from the_loop.observability.events import utc_timestamp
 from the_loop.observability.summary import RunSummary
+from the_loop.state.checkpoint import Checkpoint, CheckpointStore
 
 SYSTEM_PROMPT = (
     "You are a tiny coding agent. Use tools when you need to inspect "
@@ -33,6 +37,7 @@ class Agent:
         config: Any,
         trace_path: str,
         system_prompt: str = SYSTEM_PROMPT,
+        checkpoint_store: CheckpointStore | None = None,
     ):
         self.llm_client = llm_client
         self.tool_registry = tool_registry
@@ -41,6 +46,10 @@ class Agent:
         self.trace_path = trace_path
         self.system_prompt = system_prompt
         self.messages: list[dict] = []
+        checkpoint_dir = getattr(config, "checkpoint_dir", None)
+        self.checkpoint_store = checkpoint_store or (
+            CheckpointStore(checkpoint_dir) if checkpoint_dir is not None else None
+        )
 
     def _wall_clock_exceeded(self, started: float) -> bool:
         limit = getattr(self.config, "max_wall_clock_s", None)
@@ -71,15 +80,82 @@ class Agent:
             return str(tool_call.get("id", ""))
         return str(getattr(tool_call, "id", ""))
 
+    def _save_checkpoint(
+        self,
+        *,
+        status: str,
+        run_id: str,
+        created_at: str,
+        task: str,
+        state: dict[str, int],
+        started: float,
+        guard: Any,
+        test_gate: Any,
+    ) -> None:
+        if self.checkpoint_store is None:
+            return
+
+        prompt_tokens = state["prompt_tokens"]
+        completion_tokens = state["completion_tokens"]
+        checkpoint = Checkpoint(
+            run_id=run_id,
+            created_at=created_at,
+            updated_at=utc_timestamp(),
+            config_hash=self._config_hash(),
+            model=str(getattr(self.config, "model", "")),
+            features=sorted(getattr(self.config, "features", frozenset())),
+            task_prompt=task,
+            turn=state["turns"],
+            tool_calls_used=state["tool_calls"],
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            estimated_cost_usd=estimate_cost_usd(
+                getattr(self.config, "model", ""),
+                prompt_tokens,
+                completion_tokens,
+            ),
+            elapsed_wall_clock_s=max(0.0, time.monotonic() - started),
+            status=status,
+            messages=self.messages,
+            feature_state={
+                **({"loop_guard": guard.to_state()} if guard is not None else {}),
+                **(
+                    {"test_feedback": test_gate.to_state()}
+                    if test_gate is not None
+                    else {}
+                ),
+            },
+            trace_path=self.trace_path,
+        )
+        path = self.checkpoint_store.save(checkpoint)
+        self._emit(
+            "checkpoint_saved",
+            run_id=run_id,
+            turn=checkpoint.turn,
+            status=status,
+            path=str(path),
+        )
+
     def run(self, task: str) -> RunSummary:
         started = time.monotonic()
         status = "error"
+        trace_parent = Path(self.trace_path).parent.name
+        run_id = trace_parent or uuid.uuid4().hex
+        if (
+            run_id in {".", ".."}
+            or ".." in run_id
+            or not all(character.isalnum() or character in "._-" for character in run_id)
+        ):
+            run_id = uuid.uuid4().hex
+        created_at = utc_timestamp()
         state = {
             "turns": 0,
             "tool_calls": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
         }
+        pending_tool_calls: list[Any] = []
         max_turns = int(getattr(self.config, "max_turns", 8))
         max_tool_calls = int(getattr(self.config, "max_tool_calls", 12))
         max_tokens = getattr(self.config, "max_tokens", None)
@@ -104,6 +180,20 @@ class Agent:
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": task},
         ]
+
+        def cancel_pending_tool_calls(reason: str) -> None:
+            for pending_call in pending_tool_calls:
+                self.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": self._tool_call_id(pending_call),
+                        "content": json.dumps(
+                            {"cancelled": True, "reason": reason},
+                            separators=(",", ":"),
+                        ),
+                    }
+                )
+            pending_tool_calls.clear()
 
         try:
             self._emit(
@@ -159,14 +249,37 @@ class Agent:
                 )
 
                 self.messages.append(response.to_assistant_message())
+                pending_tool_calls = list(tool_calls)
 
                 total_tokens = state["prompt_tokens"] + state["completion_tokens"]
                 if max_tokens is not None and total_tokens >= int(max_tokens):
+                    cancel_pending_tool_calls("token_budget_exceeded")
                     status = "budget_exceeded"
+                    self._save_checkpoint(
+                        status="in_progress",
+                        run_id=run_id,
+                        created_at=created_at,
+                        task=task,
+                        state=state,
+                        started=started,
+                        guard=guard,
+                        test_gate=test_gate,
+                    )
                     break
 
                 if self._wall_clock_exceeded(started):
+                    cancel_pending_tool_calls("wall_clock_budget_exceeded")
                     status = "budget_exceeded"
+                    self._save_checkpoint(
+                        status="in_progress",
+                        run_id=run_id,
+                        created_at=created_at,
+                        task=task,
+                        state=state,
+                        started=started,
+                        guard=guard,
+                        test_gate=test_gate,
+                    )
                     break
 
                 if not tool_calls:
@@ -183,6 +296,16 @@ class Agent:
                                     "content": decision.message or "",
                                 }
                             )
+                            self._save_checkpoint(
+                                status="in_progress",
+                                run_id=run_id,
+                                created_at=created_at,
+                                task=task,
+                                state=state,
+                                started=started,
+                                guard=guard,
+                                test_gate=test_gate,
+                            )
                             continue
                         if decision.reason in {
                             "tests_blocked",
@@ -198,17 +321,29 @@ class Agent:
                         if isinstance(content, str) and content.strip()
                         else "gave_up"
                     )
+                    self._save_checkpoint(
+                        status="in_progress",
+                        run_id=run_id,
+                        created_at=created_at,
+                        task=task,
+                        state=state,
+                        started=started,
+                        guard=guard,
+                        test_gate=test_gate,
+                    )
                     break
 
                 budget_hit = False
                 guard_abort = False
                 for tool_call in tool_calls:
                     if self._wall_clock_exceeded(started):
+                        cancel_pending_tool_calls("wall_clock_budget_exceeded")
                         status = "budget_exceeded"
                         budget_hit = True
                         break
 
                     if state["tool_calls"] >= max_tool_calls:
+                        cancel_pending_tool_calls("tool_call_budget_exceeded")
                         status = "budget_exceeded"
                         budget_hit = True
                         break
@@ -242,6 +377,12 @@ class Agent:
                             "content": json.dumps(outcome.payload, default=str),
                         }
                     )
+                    tool_call_id = self._tool_call_id(tool_call)
+                    pending_tool_calls[:] = [
+                        pending
+                        for pending in pending_tool_calls
+                        if self._tool_call_id(pending) != tool_call_id
+                    ]
 
                     if guard is not None:
                         raw_args = (
@@ -262,6 +403,7 @@ class Agent:
                                 "loop_guard_nudge",
                                 reason=decision.reason,
                             )
+                            cancel_pending_tool_calls("loop_guard_nudge")
                             self.messages.append(
                                 {
                                     "role": "user",
@@ -277,9 +419,20 @@ class Agent:
                                 "loop_guard_abort",
                                 reason=decision.reason,
                             )
+                            cancel_pending_tool_calls("loop_guard_abort")
                             guard_abort = True
                             break
 
+                self._save_checkpoint(
+                    status="in_progress",
+                    run_id=run_id,
+                    created_at=created_at,
+                    task=task,
+                    state=state,
+                    started=started,
+                    guard=guard,
+                    test_gate=test_gate,
+                )
                 if budget_hit:
                     break
                 if guard_abort:
@@ -289,6 +442,7 @@ class Agent:
                 status = "budget_exceeded"
 
         except Exception as error:  # noqa: BLE001 - the run must still summarize
+            cancel_pending_tool_calls("run_error")
             status = "error"
             try:
                 self._emit(
@@ -304,6 +458,16 @@ class Agent:
                 getattr(self.config, "model", ""),
                 state["prompt_tokens"],
                 state["completion_tokens"],
+            )
+            self._save_checkpoint(
+                status=status,
+                run_id=run_id,
+                created_at=created_at,
+                task=task,
+                state=state,
+                started=started,
+                guard=guard,
+                test_gate=test_gate,
             )
             summary = RunSummary(
                 status=status,

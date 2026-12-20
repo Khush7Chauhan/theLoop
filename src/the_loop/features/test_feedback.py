@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from the_loop.tools.base import ToolResult
 
@@ -30,6 +30,28 @@ class TestFeedbackGate:
         self.last_test_passed: bool | None = None
         self.tests_blocked = False
         self.nudges_used = 0
+
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "dirty": self.dirty,
+            "last_test_passed": self.last_test_passed,
+            "tests_blocked": self.tests_blocked,
+            "nudges_used": self.nudges_used,
+            "max_nudges": self.max_nudges,
+            "mutating_tools": sorted(self.mutating_tools),
+        }
+
+    @classmethod
+    def from_state(cls, data: dict[str, Any]) -> TestFeedbackGate:
+        gate = cls(
+            max_nudges=data.get("max_nudges", 2),
+            mutating_tools=data.get("mutating_tools", {"edit_file", "write_file"}),
+        )
+        gate.dirty = data.get("dirty", False)
+        gate.last_test_passed = data.get("last_test_passed")
+        gate.tests_blocked = data.get("tests_blocked", False)
+        gate.nudges_used = data.get("nudges_used", 0)
+        return gate
 
     def record_tool(self, tool_name: str, result: ToolResult) -> None:
         if tool_name in self.mutating_tools and result.ok:

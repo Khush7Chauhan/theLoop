@@ -17,17 +17,30 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TASKS_DIR = PROJECT_ROOT / "evals" / "tasks"
 
 
-def test_discover_tasks_returns_five_sorted_tasks():
+def test_discover_tasks_returns_all_ten_sorted_tasks():
     tasks = discover_tasks(TASKS_DIR)
 
-    assert len(tasks) == 5
-    assert [task.name for task in tasks] == sorted(task.name for task in tasks)
-    assert tasks[0].name == "01_off_by_one_pagination"
+    expected_names = [
+        "config_merge_pipeline",
+        "event_bus_reentrancy",
+        "lru_recency",
+        "mini_query_engine",
+        "off_by_one_pagination",
+        "quoted_csv",
+        "retry_scheduler_queue",
+        "sliding_window",
+        "token_bucket_limiter",
+        "topo_cycle",
+    ]
+
+    assert len(tasks) == 10
+    assert [task.name for task in tasks] == expected_names
+    assert all(validate_task(task) == task.resolve() for task in tasks)
 
 
 def test_compute_task_hash_is_stable_and_excludes_oracle(tmp_path):
     task = tmp_path / "task"
-    shutil.copytree(TASKS_DIR / "02_lru_recency", task)
+    shutil.copytree(TASKS_DIR / "lru_recency", task)
 
     before = compute_task_hash(task)
     assert before == compute_task_hash(task)
@@ -45,7 +58,7 @@ def test_apply_oracle_copies_tree(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
-    apply_oracle(TASKS_DIR / "05_topo_cycle", workspace)
+    apply_oracle(TASKS_DIR / "topo_cycle", workspace)
 
     assert (workspace / "topo.py").is_file()
     assert "CycleError" in (workspace / "topo.py").read_text(encoding="utf-8")

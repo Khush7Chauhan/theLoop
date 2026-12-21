@@ -74,7 +74,7 @@ def _write_stub(tmp_path: Path, source: str) -> list[str]:
     return [sys.executable, str(path)]
 
 
-def test_noop_agent_scores_zero_of_five(tmp_path):
+def test_noop_agent_scores_zero_of_ten(tmp_path):
     tasks = discover_tasks(TASKS_DIR)
     command = _write_stub(tmp_path, _NOOP_STUB)
 
@@ -89,7 +89,7 @@ def test_noop_agent_scores_zero_of_five(tmp_path):
         for task in tasks
     ]
 
-    assert len(results) == 5
+    assert len(results) == 10
     assert all(result.hidden_tests_total > 0 for result in results)
     assert all(result.hidden_tests_absent_before_agent for result in results)
     assert all(result.agent_exit_code == 0 for result in results)
@@ -98,7 +98,7 @@ def test_noop_agent_scores_zero_of_five(tmp_path):
     assert sum(result.passed for result in results) == 0
 
 
-def test_oracle_scores_five_of_five():
+def test_oracle_scores_ten_of_ten():
     tasks = discover_tasks(TASKS_DIR)
 
     results = [
@@ -111,14 +111,14 @@ def test_oracle_scores_five_of_five():
         for task in tasks
     ]
 
-    assert len(results) == 5
+    assert len(results) == 10
     assert all(result.oracle for result in results)
     assert all(result.passed for result in results), [
         (result.task_id, result.grade_output)
         for result in results
         if not result.passed
     ]
-    assert sum(result.passed for result in results) == 5
+    assert sum(result.passed for result in results) == 10
     assert all(
         result.hidden_tests_passed == result.hidden_tests_total
         for result in results

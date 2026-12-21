@@ -1,0 +1,17 @@
+import time
+
+
+class MonotonicClock:
+    def __call__(self):
+        return time.monotonic()
+
+
+class FakeClock:
+    def __init__(self, now=0.0):
+        self.now = float(now)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds

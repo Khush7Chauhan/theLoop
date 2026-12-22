@@ -1,0 +1,33 @@
+{
+  "allow": {
+    "tools": [
+      "run_tests",
+      "mcp__docs__*"
+    ],
+    "paths": [
+      "*.py",
+      "**/*.py",
+      "tests/**",
+      "src/**"
+    ]
+  },
+  "deny": {
+    "tools": [
+      "run_shell"
+    ],
+    "paths": [
+      ".env",
+      ".env.*",
+      "**/.env",
+      "**/.env.*",
+      "secrets",
+      "secrets/**",
+      "**/secrets/**",
+      ".loop",
+      ".loop/**",
+      "**/.loop/**",
+      "..",
+      "../**"
+    ]
+  }
+}

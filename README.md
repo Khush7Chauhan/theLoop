@@ -1,161 +1,171 @@
 # the-loop
 
-A tiny coding-agent CLI. It sends a task to an OpenAI-compatible chat model and
-lets the model inspect and edit the workspace through four filesystem tools
-(`list_dir`, `read_file`, `write_file`, `edit_file`) plus two sandbox-only tools
-(`run_shell`, `run_tests`).
+A policy-guarded coding-agent loop with an isolated Docker runtime, crash-safe checkpoints, offline trace replay, and deterministic evaluation tooling.
 
-Every tool call goes through a policy engine before it runs:
+[![CI](https://github.com/Khush7Chauhan/theLoop/actions/workflows/ci.yml/badge.svg)](https://github.com/Khush7Chauhan/theLoop/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB)](pyproject.toml)
+[![Docker](https://img.shields.io/badge/docker-sandbox-2496ED)](Dockerfile.sandbox)
 
-| Action | Rule |
-| --- | --- |
-| Read `.env` or `secrets/` | denied |
-| Write or edit `.env` or `secrets/` | denied |
-| Write or edit `.loop/` | denied |
-| Write or edit `src/` or `tests/` | asks for approval (once or for the session) |
-| `run_shell` | asks for approval (once or for the session) |
-| `run_tests` | allowed; pytest runs in the sandbox |
-| Unrecognized actions or paths | denied |
-| Everything else | allowed |
+## Architecture Overview
 
-Paths are resolved against the workspace, and anything that escapes it
-(`../`, absolute paths outside the workspace, symlinks pointing outside) is
-rejected.
+```mermaid
+flowchart LR
+    CLI[CLI] --> Agent[Agent Loop]
+    Agent --> Policy[Policy Engine]
+    Policy --> Sandbox[Docker Sandbox]
+    Agent --> Trace[trace jsonl]
+    Agent --> Checkpoint[Checkpoint JSON]
+    Trace --> Replay[Offline Replay]
+    Checkpoint --> Replay
+```
 
-`edit_file` replaces exactly one occurrence of `old_text` with `new_text`. If
-the text is missing or appears more than once it returns a retryable error
-(`not_found` / `not_unique`) and leaves the file untouched, so the model has to
-supply more context instead of guessing.
+The CLI routes normal runs and `replay` through `src/the_loop/cli.py`. The runtime is documented in [System Architecture](docs/architecture.md).
 
-The policy engine, filesystem tools, shell tools, and Docker sandbox live in
-`src/the_loop/`; `loop.py` is the CLI entrypoint and re-exports the old symbols
-for compatibility.
+## Key Engineering Features
 
-## Docker sandbox
+- **Sandbox and policy engine:** Agent-chosen commands run in Docker with `--network=none`, no Linux capabilities, a read-only root, and a non-root `sandbox` user. `.loop/`, secrets, workspace escapes, and unknown tools are denied.
+- **Composable guardrails:** `loop_guard`, `test_feedback`, and JSON-aware `compression` are independent opt-in features; `features=[]` preserves the baseline.
+- **Crash-safe checkpointing and resume:** Turn boundaries write validated atomic JSON checkpoints and restore canonical history, feature state, and cumulative budgets with `--resume`.
+- **Offline `$0` trace replay:** Append-only `trace.jsonl` is replayed locally, with corrupt-tail tolerance and resumed segment markers.
+- **Two-sided evaluation harness:** 10 deterministic tasks span 5 single-module and 5 multi-file bugs, with diff hygiene, hidden tests, cache hashing, and deterministic failure taxonomy.
+- **GitHub Actions CI:** Unit and evaluation smoke checks run first, followed by Docker sandbox integration tests on Ubuntu.
 
-`run_shell` and `run_tests` never execute agent-chosen commands on the host.
-They call `run_in_sandbox` in `src/the_loop/sandbox/docker.py`, which is the
-only place that invokes the Docker CLI. Each call starts a fresh container with:
+## Benchmarks and Calibration
 
-- no network (`--network=none`)
-- one CPU, 512 MB of memory, and a 64-process limit
-- all capabilities dropped and `no-new-privileges`
-- a read-only root filesystem, with `/workspace` bind-mounted and `/tmp` as a
-  writable tmpfs
-- a non-root user (`sandbox`, UID 1000)
+The two-sided Docker calibration is deterministic:
 
-`run_shell` runs `sh -c <command>` inside that container. `run_tests` runs
-pytest strictly via argv, never through a shell. Timeouts forcibly remove the
-container, and stdout/stderr are bounded with a `[TRUNCATED]` marker.
+| Calibration mode | Score | Scope |
+| --- | ---: | --- |
+| No-op floor | `0/10` | 10 tasks |
+| Oracle ceiling | `10/10` | 10 tasks |
 
-Build the image once:
+The corpus contains 5 single-module tasks (`lru_recency`, `off_by_one_pagination`, `quoted_csv`, `sliding_window`, `topo_cycle`) and 5 multi-file tasks (`config_merge_pipeline`, `event_bus_reentrancy`, `mini_query_engine`, `retry_scheduler_queue`, `token_bucket_limiter`). Calibration verifies no hidden-test leakage and no visible-test tampering.
+
+No exported real-model ablation run is present under `benchmarks/` yet. Generate one with the exact sweep command:
 
 ```bash
+python -m evals.run_ablations --export-benchmark benchmarks
+```
+
+The runner compares these 5 isolated configs under `evals/configs/`:
+
+| Config | Features |
+| --- | --- |
+| `baseline.json` | none |
+| `ablation_loop_guard.json` | `loop_guard` |
+| `ablation_test_feedback.json` | `test_feedback` |
+| `ablation_compression.json` | `compression` |
+| `ablation_all.json` | `loop_guard`, `test_feedback`, `compression` |
+
+The export creates `benchmarks/ablation_comparison.md` and `benchmarks/manifest.json`. Add those verified artifacts after a real-model run; do not treat this reproduction command as a benchmark result.
+
+## Quickstart
+
+Python 3.10 or newer is required.
+
+### Install and build
+
+```bash
+python -m pip install -e .
 docker build -f Dockerfile.sandbox -t the-loop-sandbox:latest .
 ```
 
-`agent.py` lives on as `experiments/mcp_agent.py`, an unfinished MCP + Anthropic
-experiment. It is not part of the CLI and is not maintained.
-
-## Setup
-
-Python 3.10+ is required.
+### Run with guardrails and checkpoints
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv/Scripts/activate
-pip install -e ".[dev]"
+python -m the_loop.cli "Fix the failing tests" --workspace . --features loop_guard,test_feedback,compression --headless --policy-file evals/configs/eval_policy.json --max-turns 8 --max-tool-calls 12
+```
+
+The workspace defaults to the current directory. The default run directory is `<workspace>/.loop/runs/<run_id>`, and default checkpoints are stored in `<workspace>/.loop/checkpoints/`.
+
+### Resume an interrupted or budget-exceeded run
+
+```bash
+python -m the_loop.cli --workspace . --resume RUN_ID
+```
+
+If the configuration changed, explicitly allow the drift:
+
+```bash
+python -m the_loop.cli --workspace . --resume RUN_ID --allow-config-drift
+```
+
+A checkpoint JSON path can also be passed to `--resume`.
+
+### Replay a trace offline
+
+Replay is local and makes no model or Docker calls:
+
+```bash
+python -m the_loop.cli replay .loop/runs/RUN_ID/trace.jsonl --errors-only
+```
+
+Example output shape:
+
+```text
+Trace Replay
+============
+run_id: RUN_ID
+model: qwen/qwen2.5-vl-7b
+features: loop_guard, test_feedback
+status: budget_exceeded
+segments: 2
+resume_events: 1
+total_turns: 8
+total_tool_calls: 12
+failed_tool_calls: 2
+policy_denials: 1
+total_tokens: 18420
+estimated_cost_usd: unknown
+
+--- Segment 2 (resumed) resumed_from_turn=4 previous_status=budget_exceeded config_drift=False ---
+  Turn 5
+    Tool: OK read_file
+    Policy denials: 1
+    Feature: loop_guard_nudge (repeated_failed_call)
+```
+
+Use `--verbose` for full tool previews or `--json` for deterministic JSON output.
+
+### Tests and evaluation
+
+```bash
+python -m pytest tests/unit -q
+python -m pytest tests/integration -q
+python -m evals.run_ablations
 ```
 
 ## Configuration
 
-`loop.py` reads these environment variables (defaults shown):
+CLI flags take precedence over environment variables, then defaults.
 
-| Variable | Default | Purpose |
+| Environment variable | Default | Purpose |
 | --- | --- | --- |
-| `LOOP_BASE_URL` | `http://localhost:1234/v1` | OpenAI-compatible endpoint (e.g. LM Studio) |
-| `LOOP_API_KEY` | `lm-studio` | API key for that endpoint |
+| `LOOP_BASE_URL` | `http://localhost:1234/v1` | OpenAI-compatible endpoint |
+| `LOOP_API_KEY` | `lm-studio` | Endpoint API key |
 | `LOOP_MODEL` | `qwen/qwen2.5-vl-7b` | Model name |
 
-To use a different endpoint:
-
-```bash
-export LOOP_BASE_URL="https://api.openai.com/v1"
-export LOOP_API_KEY="sk-..."
-export LOOP_MODEL="gpt-4o-mini"
-```
-
-## Run
-
-```bash
-python loop.py "list files"
-python loop.py --workspace ../some-project "summarize this repo"
-```
-
-The workspace defaults to the current directory. Agent events are printed as
-JSON lines; the run exits `0` on a final answer, `2` when a turn, tool-call,
-token, or wall-clock budget is exhausted, and `3` for configuration errors
-(including a missing or malformed policy file).
-
-### CLI options
-
-| Flag | Default | Purpose |
+| CLI flag | Default | Purpose |
 | --- | --- | --- |
-| `--workspace PATH` | current directory | Directory the agent may inspect and edit |
-| `--headless` | off | Never prompt; resolve approvals from `--policy-file` |
-| `--policy-file PATH` | none | JSON allow/deny overrides for headless mode |
+| `--workspace PATH` | current directory | Workspace visible to tools |
+| `--headless` | off | Never prompt for approvals |
+| `--policy-file PATH` | none | JSON allow/deny overrides |
 | `--max-turns N` | `8` | Maximum model turns |
-| `--max-tool-calls N` | `12` | Maximum tool calls across the run |
+| `--max-tool-calls N` | `12` | Maximum tool calls |
 | `--max-tokens N` | unbounded | Optional total token budget |
-| `--max-wall-clock-s N` | unbounded | Optional wall-clock budget in seconds |
-| `--features a,b` | empty | Comma-separated feature flags (normalized to a sorted set) |
-| `--output-dir PATH` | `<workspace>/.loop/runs/<run_id>` | Directory for `trace.jsonl` and `summary.json` |
+| `--max-wall-clock-s N` | unbounded | Optional wall-clock budget |
+| `--features a,b` | empty | Comma-separated opt-in features |
+| `--output-dir PATH` | `<workspace>/.loop/runs/<run_id>` | Trace and summary directory |
+| `--checkpoint-dir PATH` | workspace default | Checkpoint directory |
+| `--resume RUN_ID_OR_PATH` | none | Resume from checkpoint |
+| `--allow-config-drift` | off | Permit resume with a changed config hash |
 
-CLI flags take precedence over environment variables, which take precedence
-over the defaults above.
+## Architecture Decision Records
 
-### Headless approvals
-
-Headless runs never read stdin. An `ask` decision is approved only when the
-policy file explicitly allows its tool or path; anything unresolved is denied
-with reason `headless_unresolved_ask`.
-
-```json
-{
-  "allow": {
-    "tools": ["run_shell"],
-    "paths": ["src/*", "tests/*"]
-  },
-  "deny": {
-    "tools": ["run_tests"],
-    "paths": ["docs/*"]
-  }
-}
-```
-
-Deny entries win over allow entries. Secrets (`.env`, `secrets/`), internal
-state (`.loop/`), and paths that escape the workspace are always denied and
-cannot be overridden.
-
-### Traces and summaries
-
-Every run writes an append-only JSONL trace (`trace.jsonl`) and a formatted
-`summary.json` in the run directory. The trace contains `run_start`,
-`llm_turn`, `policy_decision`, `tool_result`, and `run_end` events with UTC
-timestamps, token usage, latency, and cost. The summary is written in a
-`finally` block, so budget-exceeded and failed runs still produce valid output.
-Headless mode prints the summary path.
-
-## Tests
-
-```bash
-pytest tests/unit          # fast; no Docker or model required
-pytest -m integration      # requires Docker and the sandbox image
-pytest                     # both suites; integration tests skip without Docker
-```
-
-The unit tests cover `safe_path` (including symlink escapes), the policy rules,
-`edit_file`, `ToolResult`, the Docker runner's hardening/error handling, and the
-shell tools. The integration tests verify the edit-then-pytest flow, no-network
-enforcement, timeout cleanup, the non-root user, and output truncation. They do
-not call a model.
+| ADR | Topic |
+| --- | --- |
+| [0001](docs/decisions/0001-docker-sandbox-and-policy-isolation.md) | Docker sandbox and policy isolation |
+| [0002](docs/decisions/0002-composable-opt-in-guardrails.md) | Composable opt-in guardrails |
+| [0003](docs/decisions/0003-two-sided-evals-and-diff-hygiene.md) | Two-sided evals and diff hygiene |
+| [0004](docs/decisions/0004-atomic-turn-boundary-checkpointing.md) | Atomic turn-boundary checkpointing |
+| [0005](docs/decisions/0005-offline-append-only-trace-replay.md) | Offline append-only trace replay |

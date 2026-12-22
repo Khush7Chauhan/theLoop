@@ -4,9 +4,9 @@
       "name": "docs",
       "command": "python",
       "args": [
-        "examples/mcp_docs_server.py",
+        "tests/fixtures/mcp_docs_server.py",
         "--root",
-        "docs"
+        "tests/fixtures"
       ],
       "timeout_s": 5.0,
       "enabled": true,

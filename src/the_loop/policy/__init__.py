@@ -7,12 +7,21 @@ from the_loop.policy.approvals import (
     is_approved,
 )
 from the_loop.policy.paths import get_workspace, safe_path, set_workspace
-from the_loop.policy.rules import allow, ask, check_policy, deny
+from the_loop.policy.rules import (
+    PolicyDecision,
+    PolicyEngine,
+    allow,
+    ask,
+    check_policy,
+    deny,
+)
 
 __all__ = [
     "ApprovalDecision",
     "HeadlessApprover",
     "InteractiveApprover",
+    "PolicyDecision",
+    "PolicyEngine",
     "allow",
     "approve_current_call",
     "ask",

@@ -23,6 +23,7 @@ from the_loop.mcp.schema import (
     namespaced_tool_name,
     parse_namespaced_tool_name,
 )
+from the_loop.mcp.registry import McpToolRegistry
 
 __all__ = [
     "DEFAULT_MCP_TIMEOUT_S",
@@ -35,6 +36,7 @@ __all__ = [
     "McpProtocolError",
     "McpServerConfig",
     "McpTimeoutError",
+    "McpToolRegistry",
     "McpToolSpec",
     "StdioMcpClient",
     "format_mcp_call_result",

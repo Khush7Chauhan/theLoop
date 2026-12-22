@@ -22,7 +22,18 @@ flowchart LR
     Checkpoint --> Replay
 ```
 
-The CLI routes normal runs and `replay` through `src/the_loop/cli.py`. The runtime is documented in [System Architecture](docs/architecture.md).
+The CLI routes normal runs and `replay` through `src/the_loop/cli.py`.
+
+## Key Design Decisions
+
+| Decision | Design |
+| --- | --- |
+| Sandbox isolation | Run commands in a non-root, network-disabled Docker container; enforce workspace and secret boundaries in policy. |
+| Opt-in guardrails | Keep the baseline unchanged with `features=[]`; enable loop guard, test feedback, and compression independently. |
+| Atomic checkpoints | Validate complete turn state and replace checkpoints atomically so interrupted writes cannot corrupt the last saved state. |
+| Offline replay | Append-only traces can be inspected locally without model or Docker calls, including after a partial final line. |
+| Two-sided evals and diff hygiene | Verify the deterministic `0/10` floor and `10/10` oracle ceiling; grade hidden tests and report visible-test tampering. |
+| Default-deny MCP | Require explicit policy allows for external tools; matching denies win, and server annotations do not authorize calls. |
 
 ## Key Engineering Features
 
@@ -82,14 +93,29 @@ python -m the_loop.cli "Fix the failing tests" --workspace . --features loop_gua
 
 The workspace defaults to the current directory. The default run directory is `<workspace>/.loop/runs/<run_id>`, and default checkpoints are stored in `<workspace>/.loop/checkpoints/`.
 
-### Run with the local documentation MCP server
+### Connect a local MCP server
 
-From the repository root, the reference server reads Markdown files beneath
-`docs/` and communicates over stdio. The example policy explicitly allows its
-three `docs` tools while retaining the existing built-in policy restrictions:
+Save a config like this as `mcp-config.json`, replacing the command and
+arguments with those for a trusted stdio server:
+
+```json
+{
+  "servers": [
+    {
+      "name": "docs",
+      "command": "python",
+      "args": ["/path/to/trusted_mcp_server.py"],
+      "allowed_tools": ["list_docs", "search_docs", "read_doc"]
+    }
+  ]
+}
+```
+
+Allow the needed `mcp__docs__*` tools explicitly in your policy file, then
+pass both files to the CLI:
 
 ```bash
-python -m the_loop.cli "List the docs and read the architecture overview" --workspace . --headless --policy-file examples/policy_mcp.example.json --mcp-config examples/mcp_config.example.json
+python -m the_loop.cli "Search the documentation" --workspace . --headless --policy-file mcp-policy.json --mcp-config mcp-config.json
 ```
 
 MCP servers run as host subprocesses, not inside the Docker sandbox. Only use
@@ -176,14 +202,3 @@ CLI flags take precedence over environment variables, then defaults.
 | `--checkpoint-dir PATH` | workspace default | Checkpoint directory |
 | `--resume RUN_ID_OR_PATH` | none | Resume from checkpoint |
 | `--allow-config-drift` | off | Permit resume with a changed config hash |
-
-## Architecture Decision Records
-
-| ADR | Topic |
-| --- | --- |
-| [0001](docs/decisions/0001-docker-sandbox-and-policy-isolation.md) | Docker sandbox and policy isolation |
-| [0002](docs/decisions/0002-composable-opt-in-guardrails.md) | Composable opt-in guardrails |
-| [0003](docs/decisions/0003-two-sided-evals-and-diff-hygiene.md) | Two-sided evals and diff hygiene |
-| [0004](docs/decisions/0004-atomic-turn-boundary-checkpointing.md) | Atomic turn-boundary checkpointing |
-| [0005](docs/decisions/0005-offline-append-only-trace-replay.md) | Offline append-only trace replay |
-| [0006](docs/decisions/0006-mcp-tool-integration.md) | MCP tool integration |

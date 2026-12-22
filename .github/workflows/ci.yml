@@ -24,9 +24,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e .
           python -m pip install pytest
-      - name: Validate MCP example configuration and policy
+      - name: Validate MCP fixture configuration and policy
         run: |
-          python -c "from the_loop.config import load_policy_file; from the_loop.mcp.config import load_mcp_config; load_mcp_config('examples/mcp_config.example.json'); load_policy_file('examples/policy_mcp.example.json')"
+          python -c "from pathlib import Path; from the_loop.config import load_policy_file; from the_loop.mcp.config import load_mcp_config; assert Path('tests/fixtures/mcp_docs_server.py').is_file(); load_mcp_config('tests/fixtures/mcp_config.example.json'); load_policy_file('tests/fixtures/policy_mcp.example.json')"
       - name: Run live stdio MCP integration test
         run: python -m pytest tests/unit/test_mcp_reference_server.py -v
       - name: Run unit tests

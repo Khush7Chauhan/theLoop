@@ -15,9 +15,10 @@ from the_loop.policy import PolicyEngine
 from the_loop.tools.base import ToolResult
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-SERVER_SCRIPT = REPOSITORY_ROOT / "examples" / "mcp_docs_server.py"
-EXAMPLE_MCP_CONFIG = REPOSITORY_ROOT / "examples" / "mcp_config.example.json"
-EXAMPLE_POLICY = REPOSITORY_ROOT / "examples" / "policy_mcp.example.json"
+FIXTURES_ROOT = REPOSITORY_ROOT / "tests" / "fixtures"
+SERVER_SCRIPT = FIXTURES_ROOT / "mcp_docs_server.py"
+MCP_CONFIG_FIXTURE = FIXTURES_ROOT / "mcp_config.example.json"
+POLICY_FIXTURE = FIXTURES_ROOT / "policy_mcp.example.json"
 
 
 class ScriptedLLM:
@@ -66,9 +67,9 @@ def _registered_names(registry: McpToolRegistry) -> set[str]:
     }
 
 
-def test_reference_examples_load_with_existing_schemas():
-    config = load_mcp_config(EXAMPLE_MCP_CONFIG)
-    policy = load_policy_file(EXAMPLE_POLICY)
+def test_reference_fixtures_load_with_existing_schemas():
+    config = load_mcp_config(MCP_CONFIG_FIXTURE)
+    policy = load_policy_file(POLICY_FIXTURE)
 
     assert len(config.servers) == 1
     assert config.servers[0].name == "docs"
@@ -119,7 +120,7 @@ def test_live_server_registry_agent_policy_and_replay(tmp_path, monkeypatch):
     denied_registry.close()
     assert denied_process.returncode == 0
 
-    policy = load_policy_file(EXAMPLE_POLICY)
+    policy = load_policy_file(POLICY_FIXTURE)
     registry = McpToolRegistry(
         McpConfig(servers=[server_config]),
         PolicyEngine(policy),

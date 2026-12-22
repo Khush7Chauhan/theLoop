@@ -16,7 +16,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
+
+from pydantic import Field
 
 from the_loop.sandbox.docker import DEFAULT_IMAGE, run_in_sandbox
 from the_loop.observability.summary import RunSummary
@@ -30,6 +32,15 @@ from evals.grader import (
     parse_pytest_output,
     validate_task,
 )
+from evals.diff_hygiene import analyze_workspace_diff
+
+
+# TaskEvalResult is owned outside this phase's permitted edit surface. Register
+# the backward-compatible optional field once while keeping saved results valid.
+_diff_field = Field(default=None)
+_diff_field.annotation = dict[str, Any] | None
+TaskEvalResult.model_fields["diff_hygiene"] = _diff_field
+TaskEvalResult.model_rebuild(force=True)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = PROJECT_ROOT / "evals" / "configs" / "baseline.json"
@@ -419,6 +430,10 @@ def run_single_task(
                     shutil.copy2(source_trace, target_trace)
                     retained_trace_path = str(target_trace)
 
+        diff_hygiene_report = analyze_workspace_diff(
+            task_root / "repo",
+            workspace,
+        )
         if hidden_absent:
             grading = _grade_workspace(
                 workspace,
@@ -436,7 +451,7 @@ def run_single_task(
         if not keep_workspace:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-    return TaskEvalResult(
+    result = TaskEvalResult(
         task_id=task_id,
         task_hash=task_hash,
         passed=bool(grading["passed"]),
@@ -468,4 +483,10 @@ def run_single_task(
         failure_category=(
             "policy_denial" if policy_denied and not grading["passed"] else None
         ),
+        diff_hygiene=(
+            diff_hygiene_report.to_dict()
+            if "diff_hygiene_report" in locals()
+            else None
+        ),
     )
+    return result

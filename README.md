@@ -13,6 +13,9 @@ flowchart LR
     CLI[CLI] --> Agent[Agent Loop]
     Agent --> Policy[Policy Engine]
     Policy --> Sandbox[Docker Sandbox]
+    Agent --> McpRegistry[McpToolRegistry]
+    McpRegistry --> Policy
+    Policy --> McpServer[Host MCP Server over stdio]
     Agent --> Trace[trace jsonl]
     Agent --> Checkpoint[Checkpoint JSON]
     Trace --> Replay[Offline Replay]
@@ -27,6 +30,7 @@ The CLI routes normal runs and `replay` through `src/the_loop/cli.py`. The runti
 - **Composable guardrails:** `loop_guard`, `test_feedback`, and JSON-aware `compression` are independent opt-in features; `features=[]` preserves the baseline.
 - **Crash-safe checkpointing and resume:** Turn boundaries write validated atomic JSON checkpoints and restore canonical history, feature state, and cumulative budgets with `--resume`.
 - **Offline `$0` trace replay:** Append-only `trace.jsonl` is replayed locally, with corrupt-tail tolerance and resumed segment markers.
+- **MCP external tools:** Configured stdio servers expose `mcp__<server>__<tool>` names, are default-deny until explicitly allowed by policy, and contribute a secret-free manifest to `config_hash` so resume detects MCP tool drift.
 - **Two-sided evaluation harness:** 10 deterministic tasks span 5 single-module and 5 multi-file bugs, with diff hygiene, hidden tests, cache hashing, and deterministic failure taxonomy.
 - **GitHub Actions CI:** Unit and evaluation smoke checks run first, followed by Docker sandbox integration tests on Ubuntu.
 
@@ -77,6 +81,19 @@ python -m the_loop.cli "Fix the failing tests" --workspace . --features loop_gua
 ```
 
 The workspace defaults to the current directory. The default run directory is `<workspace>/.loop/runs/<run_id>`, and default checkpoints are stored in `<workspace>/.loop/checkpoints/`.
+
+### Run with the local documentation MCP server
+
+From the repository root, the reference server reads Markdown files beneath
+`docs/` and communicates over stdio. The example policy explicitly allows its
+three `docs` tools while retaining the existing built-in policy restrictions:
+
+```bash
+python -m the_loop.cli "List the docs and read the architecture overview" --workspace . --headless --policy-file examples/policy_mcp.example.json --mcp-config examples/mcp_config.example.json
+```
+
+MCP servers run as host subprocesses, not inside the Docker sandbox. Only use
+trusted servers, and grant access narrowly in the policy file.
 
 ### Resume an interrupted or budget-exceeded run
 
@@ -169,3 +186,4 @@ CLI flags take precedence over environment variables, then defaults.
 | [0003](docs/decisions/0003-two-sided-evals-and-diff-hygiene.md) | Two-sided evals and diff hygiene |
 | [0004](docs/decisions/0004-atomic-turn-boundary-checkpointing.md) | Atomic turn-boundary checkpointing |
 | [0005](docs/decisions/0005-offline-append-only-trace-replay.md) | Offline append-only trace replay |
+| [0006](docs/decisions/0006-mcp-tool-integration.md) | MCP tool integration |

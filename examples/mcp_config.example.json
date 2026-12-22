@@ -1,0 +1,20 @@
+{
+  "servers": [
+    {
+      "name": "docs",
+      "command": "python",
+      "args": [
+        "examples/mcp_docs_server.py",
+        "--root",
+        "docs"
+      ],
+      "timeout_s": 5.0,
+      "enabled": true,
+      "allowed_tools": [
+        "list_docs",
+        "search_docs",
+        "read_doc"
+      ]
+    }
+  ]
+}

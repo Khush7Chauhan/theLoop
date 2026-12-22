@@ -11,6 +11,7 @@ import argparse
 import sys
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,9 +19,13 @@ from the_loop.agent import Agent
 from the_loop.config import load_config
 from the_loop.errors import ConfigError
 from the_loop.llm.client import LLMClient
+from the_loop.mcp.config import McpConfigError, load_mcp_config
+from the_loop.mcp.registry import McpToolRegistry
 from the_loop.observability.events import EventLogger
 from the_loop.observability.summary import RunSummary, write_summary
 from the_loop.policy.approvals import HeadlessApprover, InteractiveApprover
+from the_loop.policy.rules import PolicyEngine
+from the_loop.mcp.client import McpError
 from the_loop.state.checkpoint import CheckpointError, CheckpointStore
 from the_loop.tools.registry import ToolRegistry
 
@@ -112,6 +117,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow resuming when the current configuration differs from the checkpoint.",
     )
+    parser.add_argument(
+        "--mcp-config",
+        default=None,
+        metavar="PATH",
+        help="Optional MCP server configuration JSON.",
+    )
     return parser
 
 
@@ -153,6 +164,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"config error: {error}", file=sys.stderr)
         return 3
 
+    mcp_registry = None
+    if config.mcp_config_path is not None:
+        try:
+            mcp_config = load_mcp_config(config.mcp_config_path)
+        except McpConfigError as error:
+            print(f"mcp config error: {error}", file=sys.stderr)
+            return 3
+
+        try:
+            mcp_registry = McpToolRegistry(
+                mcp_config,
+                policy_engine=PolicyEngine(config.policy),
+            ).start()
+        except McpError as error:
+            print(f"mcp error: {error}", file=sys.stderr)
+            return 3
+
+        config = replace(
+            config,
+            mcp_manifest_hash=mcp_registry.manifest_hash(),
+        )
+
     checkpoint = None
     if config.resume is not None:
         try:
@@ -160,6 +193,14 @@ def main(argv: list[str] | None = None) -> int:
                 config.checkpoint_dir
             ).load(config.resume)
         except CheckpointError as error:
+            if mcp_registry is not None:
+                try:
+                    mcp_registry.close()
+                except McpError as close_error:
+                    print(
+                        f"mcp error: could not close MCP registry: {close_error}",
+                        file=sys.stderr,
+                    )
             print(f"checkpoint error: {error}", file=sys.stderr)
             return 3
 
@@ -199,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
             event_logger=logger,
             config=config,
             trace_path=str(trace_path),
+            mcp_registry=mcp_registry,
         )
         summary = agent.run(
             config.task,
@@ -219,6 +261,20 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if summary is None:
             summary = _error_summary(config, trace_path, started)
+        if mcp_registry is not None:
+            try:
+                mcp_registry.close()
+            except McpError as error:
+                print(f"mcp error: could not close MCP registry: {error}", file=sys.stderr)
+                try:
+                    logger.emit(
+                        "error",
+                        error_type="McpError",
+                        message=f"Could not close MCP registry: {error}",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                summary = _error_summary(config, trace_path, started)
         try:
             write_summary(summary, summary_path)
         finally:

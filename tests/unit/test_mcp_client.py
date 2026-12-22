@@ -303,11 +303,11 @@ def test_stdio_client_timeout_terminates_server(tmp_path):
                 time.sleep(5)
         """,
     )
-    client = StdioMcpClient(_config(script, timeout_s=0.3))
+    client = StdioMcpClient(_config(script, timeout_s=5.0))
     client.start()
     started = time.monotonic()
     with pytest.raises(McpTimeoutError):
-        client.list_tools()
+        client.call_tool("slow", {}, timeout_s=0.3)
     assert time.monotonic() - started < 2
     client.close()
     assert client._process is not None

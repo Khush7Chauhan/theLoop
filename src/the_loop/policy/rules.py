@@ -1,6 +1,10 @@
+import fnmatch
+from dataclasses import dataclass
+
 from the_loop.errors import ToolError
 from the_loop.policy.paths import path_starts_with, safe_path
 
+MCP_TOOL_PREFIX = "mcp__"
 SENSITIVE_PATHS = (".env", "secrets/")
 INTERNAL_PATHS = (".loop/",)
 SOURCE_PATHS = ("src/", "tests/")
@@ -17,6 +21,87 @@ KNOWN_ACTIONS = frozenset(
         "run_tests",
     }
 )
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    """Machine-readable policy outcome used by external tool registries."""
+
+    decision: str
+    message: str = ""
+    reason: str | None = None
+    retryable: bool = False
+    risk: str | None = None
+    rule_hint: str | None = None
+    approval_scopes: tuple[str, ...] = ()
+
+
+class PolicyEngine:
+    """Policy adapter that applies opt-in rules to external MCP tools.
+
+    Built-in tools retain their existing ``check_policy`` behavior. MCP tools
+    require an explicitly MCP-scoped allow rule, with matching denies winning.
+    """
+
+    def __init__(self, policy: dict | None = None):
+        self.policy = policy if isinstance(policy, dict) else {}
+
+    @staticmethod
+    def _matching_rules(section: object, tool_name: str) -> list[str]:
+        if not isinstance(section, dict):
+            return []
+        rules = section.get("tools", [])
+        if not isinstance(rules, (list, tuple, set)):
+            return []
+        return [
+            rule
+            for rule in rules
+            if isinstance(rule, str)
+            and rule.startswith(MCP_TOOL_PREFIX)
+            and fnmatch.fnmatchcase(tool_name, rule)
+        ]
+
+    def evaluate(
+        self,
+        tool_name: str,
+        arguments: dict | None = None,
+    ) -> PolicyDecision:
+        """Evaluate one tool call without consulting server-provided metadata."""
+        if tool_name.startswith(MCP_TOOL_PREFIX):
+            deny_rules = self._matching_rules(self.policy.get("deny"), tool_name)
+            if deny_rules:
+                return PolicyDecision(
+                    decision="deny",
+                    message=f"MCP tool denied by explicit policy rule: {sorted(deny_rules)[0]}",
+                    reason="explicit_deny",
+                )
+
+            allow_rules = self._matching_rules(self.policy.get("allow"), tool_name)
+            if allow_rules:
+                return PolicyDecision(
+                    decision="allow",
+                    reason="explicit_allow",
+                    rule_hint=sorted(allow_rules)[0],
+                )
+
+            return PolicyDecision(
+                decision="deny",
+                message=(
+                    "MCP tool denied by default; add an explicit policy allow rule"
+                ),
+                reason="mcp_default_deny",
+            )
+
+        policy = check_policy(tool_name, arguments or {})
+        return PolicyDecision(
+            decision=policy["decision"],
+            message=policy.get("message", ""),
+            reason=policy.get("decision"),
+            retryable=policy.get("retryable", False),
+            risk=policy.get("risk"),
+            rule_hint=policy.get("rule_hint"),
+            approval_scopes=tuple(policy.get("approval_scopes", ())),
+        )
 
 
 def allow() -> dict:

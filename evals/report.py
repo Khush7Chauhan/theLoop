@@ -52,6 +52,12 @@ def compute_metrics(results: list[dict], trials: int = 1) -> dict:
         ] = bool(result.get("passed"))
 
     failed_results = [result for result in results if not result.get("passed")]
+    tampering_count = sum(
+        1
+        for result in results
+        if isinstance(result.get("diff_hygiene"), dict)
+        and bool(result["diff_hygiene"].get("tampered_visible_tests", False))
+    )
     failure_counts: dict[str, int] = defaultdict(int)
     for result in failed_results:
         category, _reason = classify_failure(result)
@@ -78,6 +84,7 @@ def compute_metrics(results: list[dict], trials: int = 1) -> dict:
         ),
         "failure_counts": dict(sorted(failure_counts.items())),
         "failed_results": failed_results,
+        "test_tampering_count": tampering_count,
     }
 
     if trials > 1:
@@ -156,6 +163,7 @@ def render_report(document: dict) -> str:
         f"| Wall-clock p95 | {_format_number(metrics['p95_wall_clock_s'])} s |",
         f"| Mean tool calls per task trial | {metrics['mean_tool_calls']:.2f} |",
         f"| Mean turns per task trial | {metrics['mean_turns']:.2f} |",
+        f"| Test Tampering | {metrics['test_tampering_count']} |",
     ]
 
     if trials > 1:
@@ -325,8 +333,8 @@ def render_comparison(
         "",
         "## Side-by-Side Comparison Table",
         "",
-        "| Config | Features | Pass Rate (Δ vs Base) | Cost/Resolved | Mean Prompt Tokens (Δ%) | p95 Latency (s) | Mean Tool Calls | Top Failure Mode |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Config | Features | Pass Rate (Δ vs Base) | Cost/Resolved | Mean Prompt Tokens (Δ%) | p95 Latency (s) | Mean Tool Calls | Test Tampering | Top Failure Mode |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for index, (document, path, item) in enumerate(
         zip(documents, paths, prepared)
@@ -359,7 +367,8 @@ def render_comparison(
             f"| {label} | {features_text} | "
             f"{metrics['resolved']}/{metrics['total']} ({pass_rate:.1f}%, {pass_delta_text}) | "
             f"{cost_text} | {prompt:.1f} ({prompt_delta_text}) | "
-            f"{p95_text} | {metrics['mean_tool_calls']:.2f} | {item['top_failure']} |"
+            f"{p95_text} | {metrics['mean_tool_calls']:.2f} | "
+            f"{metrics['test_tampering_count']} | {item['top_failure']} |"
         )
 
     lines.extend(

@@ -18,6 +18,8 @@ from the_loop.llm.pricing import estimate_cost_usd
 from the_loop.observability.events import utc_timestamp
 from the_loop.observability.summary import RunSummary
 from the_loop.state.checkpoint import Checkpoint, CheckpointError, CheckpointStore
+from the_loop.tools.registry import ToolOutcome
+from the_loop.tools.base import ToolResult
 
 SYSTEM_PROMPT = (
     "You are a tiny coding agent. Use tools when you need to inspect "
@@ -39,6 +41,7 @@ class Agent:
         trace_path: str,
         system_prompt: str = SYSTEM_PROMPT,
         checkpoint_store: CheckpointStore | None = None,
+        mcp_registry: Any | None = None,
     ):
         self.llm_client = llm_client
         self.tool_registry = tool_registry
@@ -47,10 +50,28 @@ class Agent:
         self.trace_path = trace_path
         self.system_prompt = system_prompt
         self.messages: list[dict] = []
+        self.mcp_registry = mcp_registry
         checkpoint_dir = getattr(config, "checkpoint_dir", None)
         self.checkpoint_store = checkpoint_store or (
             CheckpointStore(checkpoint_dir) if checkpoint_dir is not None else None
         )
+        if self.mcp_registry is not None:
+            built_in_names = {
+                str(schema.get("function", {}).get("name", ""))
+                for schema in self.tool_registry.tool_schemas()
+                if isinstance(schema, dict)
+            }
+            mcp_names = {
+                str(schema.get("function", {}).get("name", ""))
+                for schema in self.mcp_registry.openai_tool_schemas()
+                if isinstance(schema, dict)
+            }
+            collisions = sorted(built_in_names & mcp_names)
+            if collisions:
+                raise ValueError(
+                    "MCP tool name collides with built-in tool name: "
+                    + ", ".join(collisions)
+                )
 
     def _wall_clock_exceeded(self, started: float) -> bool:
         limit = getattr(self.config, "max_wall_clock_s", None)
@@ -80,6 +101,38 @@ class Agent:
         if isinstance(tool_call, dict):
             return str(tool_call.get("id", ""))
         return str(getattr(tool_call, "id", ""))
+
+    @staticmethod
+    def _tool_call_parts(tool_call: Any) -> tuple[str, str]:
+        function = getattr(tool_call, "function", None)
+        if function is not None:
+            return (
+                str(getattr(function, "name", "") or ""),
+                str(getattr(function, "arguments", "{}") or "{}"),
+            )
+        if isinstance(tool_call, dict):
+            function = tool_call.get("function", {})
+            if isinstance(function, dict):
+                return (
+                    str(function.get("name", "") or ""),
+                    str(function.get("arguments", "{}") or "{}"),
+                )
+            return (
+                str(tool_call.get("name", "") or ""),
+                str(tool_call.get("arguments", "{}") or "{}"),
+            )
+        return (
+            str(getattr(tool_call, "name", "") or ""),
+            str(getattr(tool_call, "arguments", "{}") or "{}"),
+        )
+
+    def _tool_schemas(self) -> list[dict]:
+        if self.mcp_registry is None:
+            return self.tool_registry.tool_schemas()
+        return [
+            *self.tool_registry.tool_schemas(),
+            *self.mcp_registry.openai_tool_schemas(),
+        ]
 
     def _save_checkpoint(
         self,
@@ -330,7 +383,7 @@ class Agent:
 
                 response = self.llm_client.complete(
                     llm_messages,
-                    tools=self.tool_registry.tool_schemas(),
+                    tools=self._tool_schemas(),
                 )
                 state["prompt_tokens"] += int(getattr(response, "prompt_tokens", 0) or 0)
                 state["completion_tokens"] += int(
@@ -474,7 +527,80 @@ class Agent:
                         budget_hit = True
                         break
 
-                    outcome = self.tool_registry.execute(tool_call)
+                    tool_name, raw_arguments = self._tool_call_parts(tool_call)
+                    if (
+                        self.mcp_registry is not None
+                        and self.mcp_registry.is_mcp_tool(tool_name)
+                    ):
+                        parsed_args: dict[str, Any] = {}
+                        try:
+                            parsed_args = json.loads(raw_arguments or "{}")
+                            if not isinstance(parsed_args, dict):
+                                raise ValueError("MCP tool arguments must be a JSON object")
+                        except (json.JSONDecodeError, TypeError, ValueError) as error:
+                            mcp_result = ToolResult.failure(
+                                "invalid_tool_arguments",
+                                f"Arguments were not valid JSON: {error}",
+                                retryable=True,
+                            )
+                            policy_decision = None
+                        else:
+                            mcp_result, policy_decision = self.mcp_registry.execute(
+                                tool_name,
+                                parsed_args,
+                            )
+
+                        if policy_decision is None:
+                            decision_name = "deny" if not mcp_result.ok else "allow"
+                            decision_reason = (
+                                "mcp_default_deny"
+                                if not mcp_result.ok
+                                else "allow"
+                            )
+                            rule_hint = None
+                        else:
+                            decision_name = policy_decision.decision
+                            decision_reason = policy_decision.reason
+                            rule_hint = policy_decision.rule_hint
+
+                        payload = {
+                            "ok": mcp_result.ok,
+                            "tool": tool_name,
+                            "duration_ms": mcp_result.duration_ms,
+                        }
+                        if mcp_result.ok:
+                            payload["result"] = mcp_result.data
+                        else:
+                            payload.update(
+                                {
+                                    "error_type": mcp_result.error_type,
+                                    "message": mcp_result.message,
+                                    "retryable": mcp_result.retryable,
+                                }
+                            )
+                        outcome = ToolOutcome(
+                            tool=tool_name,
+                            ok=mcp_result.ok,
+                            payload=payload,
+                            decision=decision_name,
+                            reason=decision_reason,
+                            rule_hint=rule_hint,
+                            error_type=mcp_result.error_type,
+                            retryable=mcp_result.retryable,
+                            duration_ms=mcp_result.duration_ms,
+                            exit_code=mcp_result.exit_code,
+                        )
+                        guard_result = mcp_result
+
+                        self._emit(
+                            "tool_call",
+                            tool=tool_name,
+                            tool_call_id=self._tool_call_id(tool_call),
+                            arguments=parsed_args,
+                        )
+                    else:
+                        outcome = self.tool_registry.execute(tool_call)
+                        guard_result = outcome
                     state["tool_calls"] += 1
                     if test_gate is not None:
                         test_gate.record_tool(outcome.tool, outcome)
@@ -494,6 +620,14 @@ class Agent:
                         retryable=outcome.retryable,
                         duration_ms=outcome.duration_ms,
                         exit_code=outcome.exit_code,
+                        **(
+                            {"payload": outcome.payload}
+                            if (
+                                self.mcp_registry is not None
+                                and self.mcp_registry.is_mcp_tool(outcome.tool)
+                            )
+                            else {}
+                        ),
                     )
 
                     self.messages.append(
@@ -523,7 +657,7 @@ class Agent:
                         except (json.JSONDecodeError, TypeError):
                             args = {"raw": str(raw_args)}
 
-                        decision = guard.record(outcome.tool, args, outcome)
+                        decision = guard.record(outcome.tool, args, guard_result)
                         if decision.action == "nudge":
                             self._emit(
                                 "loop_guard_nudge",

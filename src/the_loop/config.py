@@ -134,6 +134,8 @@ class RunConfig:
     checkpoint_dir: Path | None = None
     resume: str | None = None
     allow_config_drift: bool = False
+    mcp_config_path: Path | None = None
+    mcp_manifest_hash: str | None = None
 
     def config_hash(self) -> str:
         return config_hash(self)
@@ -216,6 +218,11 @@ def load_config(argv: list[str] | None = None) -> RunConfig:
         checkpoint_dir=checkpoint_dir,
         resume=args.resume,
         allow_config_drift=bool(args.allow_config_drift),
+        mcp_config_path=(
+            Path(args.mcp_config).expanduser().resolve()
+            if getattr(args, "mcp_config", None)
+            else None
+        ),
     )
 
 
@@ -253,6 +260,8 @@ def config_hash(config: RunConfig) -> str:
         "model": config.model,
         "policy": _canonical_policy(config.policy),
     }
+    if config.mcp_manifest_hash is not None:
+        payload["mcp_manifest_hash"] = config.mcp_manifest_hash
     canonical = json.dumps(
         payload,
         sort_keys=True,
@@ -260,3 +269,6 @@ def config_hash(config: RunConfig) -> str:
         ensure_ascii=True,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+AgentConfig = RunConfig
